@@ -1,5 +1,5 @@
 export type ResourceKind = 'task' | 'queue' | 'semaphore' | 'mutex' | 'timer'
-export type Resource = { id: string; kind: ResourceKind; name: string; detail: string; x: number; y: number; code?: string }
+export type Resource = { id: string; kind: ResourceKind; name: string; detail: string; x: number; y: number; code?: string; priority?: number; core?: number | null }
 export type Link = { id: string; source: string; target: string; label: string }
 
 export const kindMeta: Record<ResourceKind, { label: string; icon: string; color: string; api: string }> = {
@@ -20,6 +20,37 @@ function inferName(kind: ResourceKind, call: string, args: string): string {
   return assigned || first.replace(/^"|"$/g, '') || kindMeta[kind].label
 }
 
+function getArgumentRanges(source: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = []
+  let start = 0
+  let depth = 0
+  let quote = ''
+  let escaped = false
+  for (let index = 0; index < source.length; index += 1) {
+    const character = source[index]
+    if (quote) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === quote) quote = ''
+      continue
+    }
+    if (character === '"' || character === "'") quote = character
+    else if (character === '(' || character === '[' || character === '{') depth += 1
+    else if (character === ')' || character === ']' || character === '}') depth = Math.max(0, depth - 1)
+    else if (character === ',' && depth === 0) {
+      ranges.push([start, index])
+      start = index + 1
+    }
+  }
+  if (source.trim()) ranges.push([start, source.length])
+  return ranges
+}
+
+function integerLiteral(argument: string | undefined): number | undefined {
+  const match = argument?.trim().match(/^\(?\s*(\d+)\s*\)?[uUlL]*$/)
+  return match ? Number(match[1]) : undefined
+}
+
 export function parseCode(code: string): Resource[] {
   const resources: Resource[] = []
   const patterns: [ResourceKind, RegExp][] = [
@@ -37,15 +68,18 @@ export function parseCode(code: string): Resource[] {
       const prefix = code.slice(Math.max(0, callStart - 100), callStart)
       const args = match[2] ?? match[1] ?? ''
       const name = inferName(kind, prefix, args)
+      const taskArgs = kind === 'task' ? getArgumentRanges(args).map(([start, end]) => args.slice(start, end)) : []
+      const priority = kind === 'task' ? integerLiteral(taskArgs[4]) : undefined
+      const pinnedCore = kind === 'task' && match[0].includes('PinnedToCore') ? integerLiteral(taskArgs[6]) : null
       const id = `${kind}:${name.replace(/\W/g, '_')}`
       if (seen.has(id)) continue
       seen.add(id)
-      const detail = kind === 'task' ? `Приоритет ${args.match(/,\s*(\d+)\s*,\s*(?:&?\w+|NULL|nullptr)/)?.[1] ?? '—'}`
+      const detail = kind === 'task' ? `Приоритет ${priority ?? 'не задан'}`
         : kind === 'queue' ? `${args.split(',')[0]?.trim() || '—'} элементов`
         : kind === 'timer' ? args.split(',')[1]?.trim() || '—'
         : kind === 'mutex' ? 'Взаимное исключение'
         : 'Бинарный семафор'
-      resources.push({ id, kind, name: name.replace(/^&/, '').trim(), detail, x: 0, y: 0, code: match[0] })
+      resources.push({ id, kind, name: name.replace(/^&/, '').trim(), detail, x: 0, y: 0, code: match[0], ...(priority !== undefined ? { priority } : {}), ...(kind === 'task' ? { core: pinnedCore ?? null } : {}) })
     }
   }
   // Find task-level communication by checking API calls inside each task function.
@@ -77,10 +111,48 @@ export function parseLinks(resources: Resource[], code: string): Link[] {
   for (const task of tasks) {
     const body = code.match(new RegExp(`void\\s+${task.name}\\s*\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\n\\}`))?.[1] ?? ''
     for (const target of resources.filter(r => r.kind !== 'task')) {
-      const annotation = body.match(new RegExp(`@rtos-link\\s+${target.kind}\\s*:\\s*${target.name}\\s*\\|\\s*([^\\r\\n]+)`))
-      if (!body.includes(target.name) && !annotation) continue
-      const label = annotation?.[1]?.trim() || (/xQueueSend/.test(body) ? 'отправляет' : /xQueueReceive/.test(body) ? 'получает' : /xSemaphoreTake/.test(body) ? 'захватывает' : /xSemaphoreGive/.test(body) ? 'освобождает' : /xTimer/.test(body) ? 'запускает' : 'использует')
-      links.push({ id: `${task.id}-${target.id}`, source: task.id, target: target.id, label })
+      const escapedName = target.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const annotation = body.match(new RegExp(`@rtos-link\\s+${target.kind}\\s*:\\s*${escapedName}\\s*\\|\\s*([^\\r\\n]+)`))
+      const callsResource = (apiPattern: string) => new RegExp(`\\b(?:${apiPattern})\\s*\\(\\s*&?${escapedName}\\b`).test(body)
+      let sends = false
+      let receives = false
+      let takes = false
+      let gives = false
+      let usesTimer = false
+
+      if (target.kind === 'queue') {
+        sends = callsResource('xQueueSend(?:ToBack|ToFront|FromISR)?|xQueueOverwrite(?:FromISR)?')
+        receives = callsResource('xQueueReceive(?:FromISR)?')
+      } else if (target.kind === 'mutex' || target.kind === 'semaphore') {
+        takes = callsResource('xSemaphoreTake(?:Recursive|FromISR)?')
+        gives = callsResource('xSemaphoreGive(?:Recursive|FromISR)?')
+      } else if (target.kind === 'timer') {
+        usesTimer = callsResource('xTimer(?:Start|Stop|Reset|ChangePeriod|Delete)')
+      }
+
+      if (!annotation && !sends && !receives && !takes && !gives && !usesTimer) continue
+
+      let source = task.id
+      let destination = target.id
+      let label = annotation?.[1]?.trim() ?? 'использует'
+      if (!annotation && target.kind === 'queue') {
+        label = sends && receives ? 'отправляет / получает' : sends ? 'отправляет в очередь' : 'получает из очереди'
+        if (receives && !sends) {
+          source = target.id
+          destination = task.id
+        }
+      } else if (!annotation && target.kind === 'mutex') {
+        label = takes && gives ? 'захватывает / освобождает' : takes ? 'захватывает' : 'освобождает'
+      } else if (!annotation && target.kind === 'semaphore') {
+        label = takes && gives ? 'ожидает / сигнализирует' : takes ? 'ожидает сигнал' : 'посылает сигнал'
+        if (takes && !gives) {
+          source = target.id
+          destination = task.id
+        }
+      } else if (!annotation && target.kind === 'timer') {
+        label = 'управляет таймером'
+      }
+      links.push({ id: `${task.id}-${target.id}`, source, target: destination, label })
     }
   }
   return links
@@ -115,6 +187,24 @@ export function addLinkToCode(code: string, from: Resource, to: Resource): strin
   const escaped = task.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const matcher = new RegExp(`(void\\s+${escaped}\\s*\\([^)]*\\)\\s*\\{)`)
   return code.replace(matcher, `$1\n${annotation.trimEnd()}`)
+}
+
+export function updateTaskPriority(code: string, task: Resource, priority: number): string {
+  if (task.kind !== 'task' || !Number.isInteger(priority) || priority < 0 || !task.code) return code
+  const sourceOffset = code.indexOf(task.code)
+  if (sourceOffset < 0) return code
+  const callOpen = task.code.indexOf('(')
+  const callClose = task.code.lastIndexOf(')')
+  if (callOpen < 0 || callClose <= callOpen) return code
+  const argsStart = callOpen + 1
+  const args = task.code.slice(argsStart, callClose)
+  const priorityRange = getArgumentRanges(args)[4]
+  if (!priorityRange) return code
+  const rawArgument = args.slice(priorityRange[0], priorityRange[1])
+  const leading = rawArgument.length - rawArgument.trimStart().length
+  const valueStart = sourceOffset + argsStart + priorityRange[0] + leading
+  const valueEnd = valueStart + rawArgument.trim().length
+  return `${code.slice(0, valueStart)}${priority}${code.slice(valueEnd)}`
 }
 
 export function removeResourceFromCode(code: string, resource: Resource): string {

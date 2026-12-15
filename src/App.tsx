@@ -1,45 +1,116 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Editor from '@monaco-editor/react'
 import {
   Background, BackgroundVariant, Controls, Handle, MiniMap, Position, ReactFlow,
-  useEdgesState, useNodesState, type Connection, type Edge, type Node,
+  useEdgesState, useNodesState, type Connection, type Edge, type Node, type ReactFlowInstance,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { Activity, Braces, ChevronDown, Code2, Copy, FileDown, Layers2, Play, Plus, Search, Sparkles, Trash2, Workflow } from 'lucide-react'
-import { addLinkToCode, addResourceToCode, initialCode, kindMeta, parseCode, parseLinks, removeResourceFromCode, type Resource, type ResourceKind } from './model'
+import { Activity, Braces, ChevronDown, Code2, Copy, FileDown, Layers2, ListOrdered, Play, Plus, Search, Sparkles, Trash2, Workflow } from 'lucide-react'
+import { addLinkToCode, addResourceToCode, initialCode, kindMeta, parseCode, parseLinks, removeResourceFromCode, updateTaskPriority, type Resource, type ResourceKind } from './model'
 import { createStandaloneHtml } from './exportHtml'
 
-type GraphNodeData = { resource: Resource; selected: boolean; onSelect: () => void }
+type GraphNodeData = { resource: Resource; selected: boolean; scheduler: boolean; onSelect: () => void }
+type PriorityBand = { priority: number | null; top: number; height: number }
+type SchedulerBoardData = { height: number; bands: PriorityBand[]; resourcesTop: number }
 const nodeTypes = {
   resource: ({ data }: { data: GraphNodeData }) => {
     const meta = kindMeta[data.resource.kind]
     return <div className={`resource-node ${data.selected ? 'is-selected' : ''}`} style={{ '--node-accent': meta.color } as React.CSSProperties} onClick={data.onSelect}>
       <Handle type="target" position={Position.Left} className="flow-handle" />
-      <div className="node-top"><span className="node-icon">{meta.icon}</span><span className={`kind-chip ${data.resource.kind}`}>{meta.label}</span></div>
+      <div className="node-top"><span className="node-icon">{meta.icon}</span><span className={`kind-chip ${data.resource.kind}`}>{meta.label}</span>{data.resource.kind === 'task' && <span className="priority-badge">P{data.resource.priority ?? '?'}</span>}</div>
       <div className="node-name">{data.resource.name}</div>
-      <div className="node-detail">{data.resource.detail}</div>
+      <div className="node-detail">{data.scheduler && data.resource.kind === 'task' ? (data.resource.core === null ? 'Любое ядро' : `Закреплена за ядром ${data.resource.core}`) : data.resource.detail}</div>
       <div className="node-footer"><span className="status-dot" /> FreeRTOS <span className="node-id">{data.resource.kind.slice(0, 3).toUpperCase()}</span></div>
       <Handle type="source" position={Position.Right} className="flow-handle" />
     </div>
   },
+  schedulerBoard: ({ data }: { data: SchedulerBoardData }) => <div className="scheduler-board" style={{ width: 800, height: data.height }}>
+    <div className="scheduler-lane-title" style={{ left: 40 }}>ЯДРО 0</div>
+    <div className="scheduler-lane-title" style={{ left: 300 }}>ЯДРО 1</div>
+    <div className="scheduler-lane-title" style={{ left: 560 }}>БЕЗ ПРИВЯЗКИ</div>
+    {data.bands.map((band, index) => <div key={`${band.priority}-${index}`} className="priority-band" style={{ top: band.top, height: band.height }}>
+      <span>{band.priority === null ? 'Приоритет не определён' : `Приоритет ${band.priority}`}</span>
+    </div>)}
+    <div className="resources-band" style={{ top: data.resourcesTop }}>ПРИМИТИВЫ И РЕСУРСЫ RTOS</div>
+  </div>,
 }
 
 const kindOrder: ResourceKind[] = ['task', 'queue', 'semaphore', 'mutex', 'timer']
+
+function buildSchedulerLayout(resources: Resource[]) {
+  const tasks = resources.filter(resource => resource.kind === 'task')
+  const primitives = resources.filter(resource => resource.kind !== 'task')
+  const priorities = [...new Set(tasks.map(task => task.priority ?? null))].sort((a, b) => {
+    if (a === null) return 1
+    if (b === null) return -1
+    return b - a
+  })
+  const lanes: (number | null)[] = [0, 1, null]
+  const positions = new Map<string, { x: number; y: number }>()
+  const bands: PriorityBand[] = []
+  let cursor = 48
+
+  for (const priority of priorities) {
+    const priorityTasks = tasks.filter(task => (task.priority ?? null) === priority)
+    const counts = lanes.map(core => priorityTasks.filter(task => (task.core ?? null) === core).length)
+    const bandHeight = Math.max(145, Math.max(...counts) * 122 + 35)
+    bands.push({ priority, top: cursor, height: bandHeight })
+    lanes.forEach((core, laneIndex) => {
+      priorityTasks.filter(task => (task.core ?? null) === core).forEach((task, row) => {
+        positions.set(task.id, { x: 40 + laneIndex * 260, y: cursor + 32 + row * 122 })
+      })
+    })
+    cursor += bandHeight
+  }
+
+  const resourcesTop = cursor + 12
+  primitives.forEach((resource, index) => {
+    positions.set(resource.id, { x: 40 + (index % 3) * 260, y: resourcesTop + 32 + Math.floor(index / 3) * 130 })
+  })
+  const primitiveRows = Math.ceil(primitives.length / 3)
+  const height = Math.max(330, resourcesTop + 42 + primitiveRows * 130)
+  return { positions, bands, resourcesTop, height }
+}
 
 export default function App() {
   const [code, setCode] = useState(initialCode())
   const [selectedId, setSelectedId] = useState('')
   const [filter, setFilter] = useState('')
   const [notice, setNotice] = useState('Синхронизировано')
+  const [graphMode, setGraphMode] = useState<'architecture' | 'scheduler'>('architecture')
+  const previousGraphMode = useRef(graphMode)
+  const positionsByMode = useRef<Record<'architecture' | 'scheduler', Map<string, { x: number; y: number }>>>({
+    architecture: new Map(),
+    scheduler: new Map(),
+  })
+  const flowInstance = useRef<ReactFlowInstance | null>(null)
   const resources = useMemo(() => parseCode(code), [code])
   const links = useMemo(() => parseLinks(resources, code), [resources, code])
+  const scheduler = useMemo(() => buildSchedulerLayout(resources), [resources])
+  const schedulerLayoutKey = useMemo(() => resources
+    .map(resource => `${resource.id}:${resource.kind === 'task' ? `${resource.priority ?? 'unknown'}:${resource.core ?? 'any'}` : resource.kind}`)
+    .sort()
+    .join('|'), [resources])
+  const previousSchedulerLayoutKey = useRef(schedulerLayoutKey)
   const selected = resources.find(r => r.id === selectedId) ?? null
 
-  const nodes = useMemo<Node[]>(() => resources.map((resource, index) => {
-    const column = index % 3
-    const row = Math.floor(index / 3)
-    return { id: resource.id, type: 'resource', position: { x: 70 + column * 280, y: 96 + row * 160 }, data: { resource, selected: selectedId === resource.id, onSelect: () => setSelectedId(resource.id) } }
-  }), [resources, selectedId])
+  const nodes = useMemo<Node[]>(() => {
+    const resourceNodes = resources.map((resource, index) => {
+      const column = index % 3
+      const row = Math.floor(index / 3)
+      const position = graphMode === 'scheduler'
+        ? scheduler.positions.get(resource.id) ?? { x: 70 + column * 280, y: 96 + row * 160 }
+        : { x: 70 + column * 280, y: 96 + row * 160 }
+      return { id: resource.id, type: 'resource', position, data: { resource, selected: selectedId === resource.id, scheduler: graphMode === 'scheduler', onSelect: () => setSelectedId(resource.id) } }
+    })
+    if (graphMode !== 'scheduler') return resourceNodes
+    const board: Node<SchedulerBoardData> = {
+      id: 'scheduler:board', type: 'schedulerBoard', position: { x: 0, y: 0 },
+      data: { height: scheduler.height, bands: scheduler.bands, resourcesTop: scheduler.resourcesTop },
+      style: { width: 800, height: scheduler.height }, draggable: false, selectable: false, connectable: false, zIndex: 0,
+    }
+    return [board, ...resourceNodes]
+  }, [resources, selectedId, graphMode, scheduler])
   const edges = useMemo<Edge[]>(() => links.map(link => ({
     id: link.id, source: link.source, target: link.target, label: link.label, type: 'smoothstep', animated: true,
     style: { stroke: '#85917f', strokeWidth: 1.4 }, labelStyle: { fill: '#687265', fontSize: 10 },
@@ -48,27 +119,49 @@ export default function App() {
   const [viewNodes, setNodes, onNodesChange] = useNodesState(nodes)
   const [viewEdges, setEdges, onEdgesChange] = useEdgesState(edges)
   useEffect(() => {
+    const modeChanged = previousGraphMode.current !== graphMode
+    const oldMode = previousGraphMode.current
+    const schedulerLayoutChanged = graphMode === 'scheduler' && previousSchedulerLayoutKey.current !== schedulerLayoutKey
+    previousGraphMode.current = graphMode
+    previousSchedulerLayoutKey.current = schedulerLayoutKey
     setNodes(current => {
+      if (modeChanged) {
+        positionsByMode.current[oldMode] = new Map(current.filter(node => node.id !== 'scheduler:board').map(node => [node.id, node.position]))
+        const saved = positionsByMode.current[graphMode]
+        const next = nodes.map(node => ({ ...node, position: node.id === 'scheduler:board' ? node.position : saved.get(node.id) ?? node.position }))
+        positionsByMode.current[graphMode] = new Map(next.filter(node => node.id !== 'scheduler:board').map(node => [node.id, node.position]))
+        return next
+      }
+      if (schedulerLayoutChanged) {
+        positionsByMode.current.scheduler = new Map(nodes.filter(node => node.id !== 'scheduler:board').map(node => [node.id, node.position]))
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => flowInstance.current?.fitView({ padding: .18, duration: 180 })))
+        return nodes
+      }
       const desiredIds = new Set(nodes.map(node => node.id))
       const existing = new Map(current.filter(node => desiredIds.has(node.id)).map(node => [node.id, node]))
-      const occupied = [...existing.values()].map(node => node.position)
+      const occupied = [...existing.entries()].filter(([id]) => id !== 'scheduler:board').map(([, node]) => node.position)
       let nextSlot = 0
-      return nodes.map(node => {
+      const next = nodes.map(node => {
         const previous = existing.get(node.id)
         if (previous) return { ...node, position: previous.position }
         let position = node.position
-        for (let attempt = 0; attempt < 1000; attempt += 1) {
-          const slot = nextSlot++
-          const candidate = { x: 70 + (slot % 3) * 280, y: 96 + Math.floor(slot / 3) * 160 }
-          const overlaps = occupied.some(point => Math.abs(point.x - candidate.x) < 238 && Math.abs(point.y - candidate.y) < 122)
-          if (!overlaps) { position = candidate; break }
+        const overlaps = (candidate: { x: number; y: number }) => occupied.some(point => Math.abs(point.x - candidate.x) < 238 && Math.abs(point.y - candidate.y) < 122)
+        if (graphMode !== 'scheduler') {
+          for (let attempt = 0; attempt < 1000; attempt += 1) {
+            const slot = nextSlot++
+            const candidate = { x: 70 + (slot % 3) * 280, y: 96 + Math.floor(slot / 3) * 160 }
+            if (!overlaps(candidate)) { position = candidate; break }
+          }
         }
         occupied.push(position)
         return { ...node, position }
       })
+      positionsByMode.current[graphMode] = new Map(next.filter(node => node.id !== 'scheduler:board').map(node => [node.id, node.position]))
+      return next
     })
     setEdges(edges)
-  }, [nodes, edges, setNodes, setEdges])
+    if (modeChanged) window.requestAnimationFrame(() => window.requestAnimationFrame(() => flowInstance.current?.fitView({ padding: .18, duration: 180 })))
+  }, [nodes, edges, graphMode, schedulerLayoutKey, setNodes, setEdges])
 
   const onConnect = useCallback((connection: Connection) => {
     if (!connection.source || !connection.target) return
@@ -106,13 +199,26 @@ export default function App() {
     setSelectedId(`${selected.kind}:${next.replace(/\W/g, '_')}`)
     setNotice('Имя обновлено')
   }
+  const changePriority = (value: string, input: HTMLInputElement) => {
+    if (!selected || selected.kind !== 'task') return
+    const priority = Number(value)
+    if (value.trim() === '' || !Number.isInteger(priority) || priority < 0) {
+      input.value = selected.priority === undefined ? '' : String(selected.priority)
+      setNotice('Приоритет должен быть целым числом от 0 и выше')
+      return
+    }
+    setCode(current => updateTaskPriority(current, selected, priority))
+    setNotice(`Приоритет задачи изменён на ${priority}`)
+  }
   const copyCode = async () => {
     await navigator.clipboard?.writeText(code)
     setNotice('Код скопирован')
   }
   const autoLayout = () => setNodes(current => current.map((node, index) => ({
     ...node,
-    position: { x: 70 + (index % 3) * 280, y: 96 + Math.floor(index / 3) * 160 },
+    position: graphMode === 'scheduler'
+      ? nodes.find(layoutNode => layoutNode.id === node.id)?.position ?? node.position
+      : { x: 70 + (index % 3) * 280, y: 96 + Math.floor(index / 3) * 160 },
   })))
   const exportHtml = () => {
     const blob = new Blob([createStandaloneHtml(code, resources, links)], { type: 'text/html;charset=utf-8' })
@@ -152,7 +258,8 @@ export default function App() {
         <summary className="section-heading components-heading"><span>СВОЙСТВА</span><button className="text-action" onClick={e => { e.preventDefault(); setSelectedId('') }}>Готово</button><ChevronDown size={13} /></summary>
         <div className="selected-type"><span className={`entity-glyph ${selected.kind}`}>{kindMeta[selected.kind].icon}</span><div><strong>{kindMeta[selected.kind].label}</strong><span>{kindMeta[selected.kind].api}</span></div></div>
         <label className="field-label">Имя<input key={selected.id} defaultValue={selected.name} onBlur={e => renameSelected(e.target.value)} onKeyDown={e => e.key === 'Enter' && e.currentTarget.blur()} /></label>
-        <div className="property-note">{selected.detail}</div>
+        {selected.kind === 'task' && <><label className="field-label">Приоритет<input key={`priority-${selected.id}-${selected.priority ?? 'unknown'}`} type="number" min="0" step="1" defaultValue={selected.priority ?? ''} placeholder="Введите целое число" onBlur={e => changePriority(e.currentTarget.value, e.currentTarget)} onKeyDown={e => e.key === 'Enter' && e.currentTarget.blur()} /></label><div className="property-hint">Чем выше число, тем выше приоритет среди готовых задач.</div></>}
+        {selected.kind !== 'task' && <div className="property-note">{selected.detail}</div>}
         <div className="side-connections"><span>СВЯЗИ</span><b>{links.filter(l => l.source === selected.id || l.target === selected.id).length}</b></div>
         {links.filter(l => l.source === selected.id || l.target === selected.id).map(link => { const other = resources.find(r => r.id === (link.source === selected.id ? link.target : link.source)); return <div className="connection-row" key={link.id}><span className={`entity-glyph ${other?.kind}`}>{other && kindMeta[other.kind].icon}</span><span>{other?.name}</span></div> })}
         <button className="delete-button" onClick={removeSelected}><Trash2 size={14} /> Удалить</button>
@@ -166,12 +273,12 @@ export default function App() {
         <div className="pane-footer"><span><span className="green-dot" />Синхронизировано</span><span>{code.split('\n').length} строк <i/> UTF-8</span></div>
       </section>
       <section className="work-pane graph-pane">
-        <div className="pane-header"><div className="pane-title"><Workflow size={15} /><span>АРХИТЕКТУРА</span><i>/</i><b>{resources.length} узлов</b></div><div className="graph-status"><Activity size={13} /> {links.length} связей</div></div>
+        <div className="pane-header"><div className="pane-title">{graphMode === 'scheduler' ? <ListOrdered size={15} /> : <Workflow size={15} />}<span>{graphMode === 'scheduler' ? 'ПЛАНИРОВЩИК' : 'АРХИТЕКТУРА'}</span><i>/</i><b>{resources.length} узлов</b></div><div className="graph-header-actions"><div className="graph-mode-switch"><button className={graphMode === 'architecture' ? 'active' : ''} onClick={() => setGraphMode('architecture')}>Схема</button><button className={graphMode === 'scheduler' ? 'active' : ''} onClick={() => setGraphMode('scheduler')}>Приоритеты</button></div><div className="graph-status"><Activity size={13} /> {links.length}</div></div></div>
         <div className="canvas-area">
-          <div className="canvas-legend"><span><i className="legend-task" />Задача</span><span><i className="legend-primitive" />Ресурс RTOS</span><span><i className="legend-link" />Связь</span></div>
+          {graphMode === 'architecture' ? <div className="canvas-legend"><span><i className="legend-task" />Задача</span><span><i className="legend-primitive" />Ресурс RTOS</span><span><i className="legend-link" />Связь</span></div> : <div className="canvas-legend"><span><i className="legend-task" />P выше — приоритет выше</span><span><i className="legend-link" />Задачи без закрепления — отдельная дорожка</span></div>}
           {resources.length === 0 && <div className="empty-state"><div className="empty-art"><Layers2 size={26} /></div><h3>Добавьте компонент</h3><p>Выберите тип слева или напишите FreeRTOS-код.</p></div>}
-          <ReactFlow nodes={viewNodes} edges={viewEdges} nodeTypes={nodeTypes} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={onConnect} onPaneClick={() => setSelectedId('')} fitView fitViewOptions={{ padding: .2 }} minZoom={.3} maxZoom={1.6} proOptions={{ hideAttribution: true }}>
-            <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#e0e5dd" /><MiniMap pannable zoomable nodeColor={n => kindMeta[(n.data as GraphNodeData).resource.kind].color} maskColor="rgba(248,250,247,.7)" /><Controls showInteractive={false} />
+          <ReactFlow nodes={viewNodes} edges={viewEdges} nodeTypes={nodeTypes} onInit={instance => { flowInstance.current = instance }} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={onConnect} onPaneClick={() => setSelectedId('')} fitView fitViewOptions={{ padding: .2 }} minZoom={.3} maxZoom={1.6} proOptions={{ hideAttribution: true }}>
+            <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="#e0e5dd" /><MiniMap pannable zoomable nodeColor={n => n.type === 'schedulerBoard' ? 'transparent' : kindMeta[(n.data as GraphNodeData).resource.kind].color} maskColor="rgba(248,250,247,.7)" /><Controls showInteractive={false} />
           </ReactFlow>
         </div>
         <div className="pane-footer"><span><span className="green-dot" />{notice}</span><span>FreeRTOS 10.x</span></div>
